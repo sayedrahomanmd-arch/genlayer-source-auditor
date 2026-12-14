@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GenLayer Source Auditor</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#0b1020;color:#eef2ff}
+main{max-width:860px;margin:0 auto;padding:40px 20px 64px}
+h1{font-size:2.4rem;margin:0 0 8px}.sub{color:#aab4d6;line-height:1.6}
+.card{background:#151b33;border:1px solid #2a3357;border-radius:16px;padding:22px;margin-top:22px}
+label{display:block;font-weight:600;margin:16px 0 6px}input{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #39436e;background:#0e1430;color:#fff}
+button{background:#7c5cff;color:#fff;border:0;border-radius:10px;padding:12px 18px;font-weight:700;cursor:pointer;margin:18px 10px 0 0}
+button.secondary{background:#26305a}button:disabled{opacity:.5;cursor:wait}
+#status{white-space:pre-wrap;line-height:1.6;color:#c9d3ff}pre{white-space:pre-wrap;word-break:break-word;background:#0e1430;border-radius:10px;padding:16px;overflow:auto}
+.badge{display:inline-block;background:#26305a;border-radius:999px;padding:4px 10px;font-size:.85rem}
+</style>
+</head>
+<body>
+<main>
+<span class="badge">GenLayer Intelligent Contract dApp</span>
+<h1>Source Auditor</h1>
+<p class="sub">Submit a public source-code URL. Validators fetch the code, an LLM reviews it for security and correctness risks, and the structured report is stored on-chain by the <code>SourceAuditor</code> contract. Deploy <code>contracts/source_auditor.py</code> in GenLayer Studio (studionet), paste its address below, and connect a browser wallet to run an audit. Reading the latest report needs no wallet.</p>
+<section class="card">
+<label for="contract">Deployed SourceAuditor contract address</label>
+<input id="contract" placeholder="0x..." autocomplete="off">
+<label for="source">Public source URL (HTTPS)</label>
+<input id="source" placeholder="https://raw.githubusercontent.com/owner/repo/main/contract.py">
+<label for="focus">Audit focus</label>
+<input id="focus" value="security, correctness, and maintainability">
+<div>
+<button id="connect">Connect wallet</button>
+<button id="run" disabled>Run audit on-chain</button>
+<button id="read" class="secondary">Read latest report</button>
+</div>
+<p id="status">Idle.</p>
+<pre id="result" hidden></pre>
+</section>
+</main>
+<script type="module">
+import { createClient, isSuccessful } from 'https://cdn.jsdelivr.net/npm/genlayer-js@1/+esm';
+import { studionet } from 'https://cdn.jsdelivr.net/npm/genlayer-js@1/chains/+esm';
+const $ = (id) => document.getElementById(id);
+let account = null;
+function setStatus(text) { $('status').textContent = text; }
+function showReport(raw) {
+  let parsed = raw;
+  try { parsed = JSON.parse(raw); } catch {}
+  $('result').hidden = false;
+  $('result').textContent = typeof parsed === 'string' ? parsed : JSON.stringify(parsed, null, 2);
+}
+function contractAddress() {
+  const value = $('contract').value.trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(value)) throw new Error('Enter a valid 0x contract address first.');
+  return value;
+}
+function readClient() { return createClient({ chain: studionet }); }
+$('connect').addEventListener('click', async () => {
+  try {
+    if (!window.ethereum) throw new Error('No EIP-1193 wallet found in this browser.');
+    const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
+    account = accounts[0];
+    const client = createClient({ chain: studionet, account, provider: window.ethereum });
+    await client.connect('studionet');
+    $('run').disabled = false;
+    setStatus('Wallet connected: ' + account);
+  } catch (error) { setStatus('Connect failed: ' + error.message); }
+});
+$('read').addEventListener('click', async () => {
+  try {
+    setStatus('Reading get_latest_audit() from the contract...');
+    const report = await readClient().readContract({ address: contractAddress(), functionName: 'get_latest_audit', args: [] });
+    showReport(report);
+    setStatus('Latest on-chain report loaded.');
+  } catch (error) { setStatus('Read failed: ' + error.message); }
+});
+$('run').addEventListener('click', async () => {
+  const source = $('source').value.trim();
+  if (!source.startsWith('https://')) { setStatus('Source URL must start with https://'); return; }
+  $('run').disabled = true;
+  let txId = null;
+  try {
+    const client = createClient({ chain: studionet, account, provider: window.ethereum });
+    const write = { address: contractAddress(), functionName: 'audit_source', args: [source, $('focus').value.trim()] };
+    setStatus('Estimating transaction fees...');
+    const estimate = await client.estimateTransactionFeesForWrite(write);
+    setStatus('Submitting audit_source transaction. Confirm it in your wallet...');
+    txId = await client.writeContract({ ...write, fees: { distribution: estimate.distribution, feeValue: estimate.feeValue } });
+    setStatus('Transaction submitted: ' + txId + '\nWaiting for validator decision and finalization. Do not resubmit.');
+    const transaction = await client.waitForFinalization({ hash: txId });
+    if (!isSuccessful(transaction)) throw new Error('Write did not succeed: ' + transaction.statusName + '/' + transaction.txExecutionResultName + ' (tx ' + txId + ')');
+    const report = await readClient().readContract({ address: contractAddress(), functionName: 'get_latest_audit', args: [] });
+    showReport(report);
+    setStatus('Audit finalized successfully. Transaction: ' + txId);
+  } catch (error) {
+    setStatus((txId ? 'Transaction ' + txId + ' may already have executed; check it before retrying. ' : 'Submission failed before a transaction ID existed. ') + error.message);
+  } finally { $('run').disabled = false; }
+});
+</script>
+</body>
+</html>
